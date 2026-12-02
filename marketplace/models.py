@@ -48,9 +48,13 @@ class Proposal(models.Model):
 
 
 class Order(models.Model):
+    # Jarayon: new -> in_progress -> review -> completed
+    #                       ^____________|  (buyurtmachi qaytarsa)
+    # Bekor qilish: new yoki in_progress holatida mumkin
     STATUS_CHOICES = (
         ('new', 'Yangi'),
         ('in_progress', 'Jarayonda'),
+        ('review', 'Tekshiruvda'),
         ('completed', 'Bajarildi'),
         ('cancelled', 'Bekor qilindi'),
     )
@@ -59,6 +63,8 @@ class Order(models.Model):
     client = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='client_orders')
     freelancer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='freelancer_orders')
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='new')
+    # buyurtmachi ishni qaytarganda yozadigan izoh
+    revision_note = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

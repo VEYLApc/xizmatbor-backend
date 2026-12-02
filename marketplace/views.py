@@ -1,20 +1,16 @@
-from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from rest_framework import viewsets, mixins, permissions, status
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.response import Response
-from rest_framework.views import APIView
 
 from .models import Category, Service, Proposal, Order
 from .serializers import (CategorySerializer, ServiceSerializer,
-                          ProposalSerializer, OrderSerializer,
-                          AdminUserSerializer)
-from .permissions import (IsAdminRole, IsClient, IsClientOrAdmin,
-                          IsFreelancer, is_admin)
+                          ProposalSerializer, OrderSerializer)
+from .permissions import IsAdminRole, IsClient, IsFreelancer, is_admin
 
-User = get_user_model()
+
 class CategoryViewSet(viewsets.ModelViewSet):
     queryset = Category.objects.all()
     serializer_class = CategorySerializer
@@ -35,12 +31,13 @@ class ServiceViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = Service.objects.all().order_by('-created_at')
+        qs = (Service.objects.select_related('category', 'client')
+              .order_by('-created_at'))
         if is_admin(user):
             return qs
         if user.role == 'freelancer':
             return qs.filter(status='open')
-        return qs.filter(client=user)  # buyurtmachi faqat o'z e'lonlarini ko'radi
+        return qs.filter(client=user)
 
     def perform_create(self, serializer):
         serializer.save(client=self.request.user)
@@ -50,7 +47,8 @@ class ServiceViewSet(viewsets.ModelViewSet):
         service = self.get_object()
         if service.status != 'open':
             raise ValidationError("Bu e'lon allaqachon jarayonda yoki yopilgan.")
-        proposal = get_object_or_404(Proposal, pk=request.data.get('proposal_id'), service=service)
+        proposal = get_object_or_404(
+            Proposal, pk=request.data.get('proposal_id'), service=service)
 
         with transaction.atomic():
             proposal.status = 'accepted'
@@ -76,24 +74,46 @@ class ProposalViewSet(mixins.CreateModelMixin, mixins.ListModelMixin,
 
     def get_queryset(self):
         user = self.request.user
-        qs = Proposal.objects.all().order_by('-created_at')
+        qs = (Proposal.objects.select_related('service', 'freelancer')
+              .order_by('-created_at'))
         if is_admin(user):
-            return qs
-        if user.role == 'freelancer':
-            return qs.filter(freelancer=user)
-        return qs.filter(service__client=user)
+            pass
+        elif user.role == 'freelancer':
+            qs = qs.filter(freelancer=user)
+        else:
+            qs = qs.filter(service__client=user)
+
+        service_id = self.request.query_params.get('service')
+        if service_id:
+            qs = qs.filter(service_id=service_id)
+        return qs
 
     def perform_create(self, serializer):
         serializer.save(freelancer=self.request.user)
 
 
-class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin,
+                   viewsets.GenericViewSet):
     serializer_class = OrderSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    # Ruxsat etilgan o'tishlar: (rol, hozirgi holat) -> mumkin bo'lgan yangi holatlar
+    #
+    #   new --(ijrochi)--> in_progress --(ijrochi)--> review
+    #   review --(buyurtmachi)--> completed  yoki  in_progress (izoh bilan qaytarish)
+    #   new / in_progress --(buyurtmachi)--> cancelled
+    TRANSITIONS = {
+        ('freelancer', 'new'): ['in_progress'],
+        ('freelancer', 'in_progress'): ['review'],
+        ('client', 'review'): ['completed', 'in_progress'],
+        ('client', 'new'): ['cancelled'],
+        ('client', 'in_progress'): ['cancelled'],
+    }
+
     def get_queryset(self):
         user = self.request.user
-        qs = Order.objects.all().order_by('-created_at')
+        qs = (Order.objects.select_related('service', 'proposal', 'client', 'freelancer')
+              .order_by('-created_at'))
         if is_admin(user):
             return qs
         if user.role == 'freelancer':
@@ -102,27 +122,34 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Ge
 
     @action(detail=True, methods=['patch'], url_path='status')
     def set_status(self, request, pk=None):
-        order = self.get_object()
+        order = self.get_object()  # faqat o'z buyurtmasini ko'ra oladi
         new_status = request.data.get('status')
+        note = (request.data.get('note') or '').strip()
         user = request.user
 
-        # kim, qaysi holatdan, qaysi holatga o'tkaza oladi
-        allowed = {
-            ('freelancer', 'new'): ['in_progress'],
-            ('client', 'in_progress'): ['completed', 'cancelled'],
-            ('client', 'new'): ['cancelled'],
-        }
         if is_admin(user):
             valid = [s for s, _ in Order.STATUS_CHOICES]
         else:
-            valid = allowed.get((user.role, order.status), [])
+            valid = self.TRANSITIONS.get((user.role, order.status), [])
 
         if new_status not in valid:
             raise PermissionDenied("Bu holatga o'tkazishga ruxsatingiz yo'q.")
 
-        order.status = new_status
-        order.save()
-        if new_status in ('completed', 'cancelled'):
-            order.service.status = 'closed'
-            order.service.save()
+        # Buyurtmachi ishni qaytarsa, nimani tuzatish kerakligini yozishi shart
+        returning = order.status == 'review' and new_status == 'in_progress'
+        if returning and not note:
+            raise ValidationError({'note': "Qaytarish sababini yozing."})
+
+        with transaction.atomic():
+            order.status = new_status
+            if returning:
+                order.revision_note = note
+            elif new_status == 'review':
+                order.revision_note = ''  # yangi topshirishda eski izoh tozalanadi
+            order.save()
+
+            if new_status in ('completed', 'cancelled'):
+                order.service.status = 'closed'
+                order.service.save()
+
         return Response(OrderSerializer(order).data)
